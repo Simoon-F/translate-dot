@@ -27,6 +27,12 @@ struct TranslateDotApp: App {
                 )
             }
 
+            Button(L10n.text("menu.input", "Typed translation", "输入翻译"), action: appDelegate.translateInput)
+            Button(L10n.text("menu.ocr", "Extract screenshot text", "截图提取文字"), action: appDelegate.extractScreenshotText)
+            Button(L10n.text("menu.repeat_capture", "Repeat last capture", "重译上次区域"), action: appDelegate.repeatCapture)
+            Divider()
+            Button(L10n.text("menu.readiness", "Readiness check", "就绪检查"), action: appDelegate.showReadiness)
+
             SettingsLink {
                 Label(
                     L10n.string("menu.settings", defaultValue: "Settings…"),

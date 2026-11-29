@@ -9,12 +9,17 @@ struct TranslationPanelContent: View {
     var translated: String?
     var statusMessage: String?
     var hint: String?
+    var errorTitle: String?
+    var errorMessage: String?
     @StateObject private var speechController = TextSpeechController()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             LanguageRouteBar(
-                source: source ?? L10n.string("language.auto_detect", defaultValue: "Auto-detect"),
+                viewModel: viewModel,
+                source: source ?? (AppSettings.shared.sourceLanguageIdentifier.isEmpty
+                    ? L10n.string("language.auto_detect", defaultValue: "Auto-detect")
+                    : AppSettings.shared.languageDisplayName(for: AppSettings.shared.sourceLanguageIdentifier)),
                 target: target ?? AppSettings.shared.languageDisplayName(
                     for: AppSettings.shared.targetLanguageIdentifier
                 ),
@@ -22,16 +27,20 @@ struct TranslationPanelContent: View {
                 onLanguageChanged: { viewModel.retranslateWithCurrentLanguages() }
             )
             Divider().opacity(0.45)
-            OriginalEditorCard(
-                viewModel: viewModel,
-                hint: hint,
-                speechController: speechController
-            )
-            Divider().opacity(0.45)
+            if !viewModel.showsCompactResult {
+                OriginalEditorCard(
+                    viewModel: viewModel,
+                    hint: hint,
+                    speechController: speechController
+                )
+                Divider().opacity(0.45)
+            }
             TranslationResultCard(
                 viewModel: viewModel,
                 translated: translated,
                 statusMessage: statusMessage,
+                errorTitle: errorTitle,
+                errorMessage: errorMessage,
                 speechController: speechController
             )
             .frame(minHeight: 120, maxHeight: .infinity)
@@ -43,9 +52,10 @@ struct TranslationPanelContent: View {
 }
 
 struct LanguageRouteBar: View {
+    @ObservedObject var viewModel: TranslationViewModel
     let source: String
     let target: String
-    let settings: AppSettings
+    @ObservedObject var settings: AppSettings
     let onLanguageChanged: () -> Void
 
     var body: some View {
@@ -54,14 +64,20 @@ struct LanguageRouteBar: View {
                 .foregroundStyle(.tint)
             LanguagePickerMenu(
                 selection: Binding(
-                    get: { settings.sourceLanguageIdentifier },
+                    get: { viewModel.quickTranslationDirection?.sourceIdentifier ?? settings.sourceLanguageIdentifier },
                     set: { identifier in
-                        guard identifier != settings.sourceLanguageIdentifier else { return }
+                        let current = viewModel.quickTranslationDirection?.sourceIdentifier ?? settings.sourceLanguageIdentifier
+                        guard identifier != current else { return }
+                        if let direction = viewModel.quickTranslationDirection {
+                            settings.targetLanguageIdentifier = direction.targetIdentifier
+                        }
                         settings.sourceLanguageIdentifier = identifier
                         onLanguageChanged()
                     }
                 ),
-                label: source,
+                label: viewModel.quickTranslationDirection.map {
+                    settings.languageDisplayName(for: $0.sourceIdentifier)
+                } ?? source,
                 options: settings.supportedLanguageIdentifiers,
                 displayName: { settings.languageDisplayName(for: $0) },
                 includesAutoDetect: true,
@@ -72,22 +88,38 @@ struct LanguageRouteBar: View {
                 .foregroundStyle(.tertiary)
             LanguagePickerMenu(
                 selection: Binding(
-                    get: { settings.targetLanguageIdentifier },
+                    get: { viewModel.quickTranslationDirection?.targetIdentifier ?? settings.targetLanguageIdentifier },
                     set: { identifier in
-                        guard identifier != settings.targetLanguageIdentifier else { return }
+                        let current = viewModel.quickTranslationDirection?.targetIdentifier ?? settings.targetLanguageIdentifier
+                        guard identifier != current else { return }
+                        if let direction = viewModel.quickTranslationDirection {
+                            settings.sourceLanguageIdentifier = direction.sourceIdentifier
+                        }
                         settings.targetLanguageIdentifier = identifier
                         onLanguageChanged()
                     }
                 ),
-                label: target,
+                label: viewModel.quickTranslationDirection.map {
+                    settings.languageDisplayName(for: $0.targetIdentifier)
+                } ?? target,
                 options: settings.supportedLanguageIdentifiers,
                 displayName: { settings.languageDisplayName(for: $0) },
                 includesAutoDetect: false,
                 helpText: L10n.string("panel.choose_target_language", defaultValue: "Choose Target Language")
             )
             Spacer()
-            Text("⌘↩")
-                .foregroundStyle(.tertiary)
+            ForEach(QuickTranslationDirection.allCases, id: \.self) { direction in
+                Button(direction.title) {
+                    viewModel.quickTranslate(direction)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(viewModel.quickTranslationDirection == direction ? Color.accentColor : Color.secondary)
+                .keyboardShortcut(KeyEquivalent(direction.shortcut), modifiers: .command)
+                .help("\(direction.title) (⌘\(String(direction.shortcut)))")
+                .disabled(!viewModel.canQuickTranslate)
+                .fixedSize()
+            }
         }
         .font(.system(size: 12))
         .padding(.horizontal, 20)
@@ -136,7 +168,7 @@ private struct LanguagePickerMenu: View {
         .menuStyle(.button)
         .buttonStyle(.borderless)
         .menuIndicator(.hidden)
-        .fixedSize()
+        .fixedSize(horizontal: false, vertical: true)
         .help(helpText)
         .accessibilityLabel(label)
     }
@@ -277,6 +309,8 @@ private struct TranslationResultCard: View {
     @ObservedObject var viewModel: TranslationViewModel
     let translated: String?
     let statusMessage: String?
+    let errorTitle: String?
+    let errorMessage: String?
     @ObservedObject var speechController: TextSpeechController
 
     private var isTranslationCopied: Bool {
@@ -317,8 +351,28 @@ private struct TranslationResultCard: View {
                     isDisabled: translated == nil,
                     action: { viewModel.copyTranslation() }
                 )
+                .keyboardShortcut("c", modifiers: [.command, .shift])
             }
-            if let translated {
+            if viewModel.isRetranslating {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.text("panel.retranslating", "Updating translation…", "正在更新译文…")).foregroundStyle(.secondary)
+                }
+            }
+            if let errorMessage {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(errorTitle ?? L10n.string("panel.failure_title", defaultValue: "Translation Incomplete"),
+                              systemImage: "exclamationmark.triangle")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(errorMessage)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else if let translated {
                 ScrollView {
                     Text(translated)
                         .font(.system(size: 14))
@@ -343,6 +397,26 @@ private struct TranslationResultCard: View {
                 ))
                 .font(.system(size: 12))
                 .foregroundStyle(.tertiary)
+            }
+            if translated != nil {
+                HStack(spacing: 8) {
+                    Text(viewModel.engineName).font(.system(size: 10)).foregroundStyle(.tertiary)
+                    Spacer(minLength: 0)
+                    if viewModel.canReplaceSelection {
+                        Button(L10n.text("replace.action", "Replace original", "替换原文")) { viewModel.onReplaceSelection?() }
+                            .disabled(!viewModel.canReplaceCurrentTranslation)
+                            .keyboardShortcut(.return, modifiers: [.command, .shift])
+                    }
+                    if viewModel.canUndoReplacement {
+                        Button(L10n.text("replace.undo", "Undo replacement", "撤销回填")) { viewModel.onUndoReplacement?() }
+                            .keyboardShortcut("z", modifiers: [.command, .option])
+                    }
+                    if AppSettings.shared.backupEngine.isReady {
+                        BackupTranslateButton(viewModel: viewModel)
+                    }
+                }
+                .font(.system(size: 11)).buttonStyle(.bordered)
+                .padding(.trailing, 14)
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)

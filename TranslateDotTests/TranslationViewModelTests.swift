@@ -2,6 +2,7 @@ import AVFoundation
 import AppKit
 import Foundation
 import XCTest
+@preconcurrency import Translation
 @testable import TranslateDot
 
 @MainActor
@@ -261,11 +262,297 @@ final class TranslationViewModelTests: XCTestCase {
         XCTAssertEqual(submittedText, "Bonjour le monde")
     }
 
+    func testFailureKeepsOriginalEditableAndAllowsUnchangedRetry() {
+        let pasteboard = NSPasteboard(name: .init("TranslateDotTests.\(UUID().uuidString)"))
+        let viewModel = TranslationViewModel(pasteboard: pasteboard)
+        let request = TranslationRequest(text: "Hello")
+        viewModel.showLoading(for: request)
+        viewModel.showFailure("Failed", requestID: request.id)
+        var submitted: String?
+        viewModel.onRetranslate = { submitted = $0 }
+
+        XCTAssertTrue(viewModel.canRetryCurrentRequest)
+        XCTAssertEqual(viewModel.activeOriginalText, "Hello")
+        XCTAssertTrue(viewModel.canTranslateFromEditor)
+        viewModel.translateFromEditor()
+        XCTAssertEqual(submitted, "Hello")
+        viewModel.copyOriginal()
+        XCTAssertEqual(pasteboard.string(forType: .string), "Hello")
+
+        viewModel.updateActiveOriginalText("  Hello world  ")
+        viewModel.translateFromEditor()
+        XCTAssertEqual(submitted, "Hello world")
+        viewModel.updateActiveOriginalText("")
+        XCTAssertFalse(viewModel.canTranslateFromEditor)
+        viewModel.updateActiveOriginalText(String(repeating: "a", count: TranslationViewModel.maximumEditableCharacterCount + 1))
+        XCTAssertFalse(viewModel.canTranslateFromEditor)
+    }
+
+    func testSelectionFailureDoesNotOfferRetryOfAnEarlierRequest() {
+        let viewModel = TranslationViewModel()
+        viewModel.showLoading(for: TranslationRequest(text: "Old text"))
+        viewModel.showSelectionError(.selectedTextUnsupported)
+        XCTAssertFalse(viewModel.canRetryCurrentRequest)
+        XCTAssertFalse(viewModel.canTranslateFromEditor)
+    }
+
+    func testQuickTranslationUsesCurrentEditedTextAndRequestedDirection() {
+        let viewModel = TranslationViewModel()
+        let request = TranslationRequest(text: "Original")
+        viewModel.showLoading(for: request)
+        viewModel.updateDraftOriginal("  Edited text  ")
+        var submitted: String?
+        var direction: QuickTranslationDirection?
+        viewModel.onQuickTranslate = { submitted = $0; direction = $1 }
+        viewModel.quickTranslate(.englishToChinese)
+        XCTAssertEqual(submitted, "Edited text")
+        XCTAssertEqual(direction, .englishToChinese)
+        viewModel.quickTranslate(.chineseToEnglish)
+        XCTAssertEqual(direction, .chineseToEnglish)
+    }
+
+    func testQuickTranslationWorksFromManualInputAndFailure() {
+        let viewModel = TranslationViewModel()
+        viewModel.showManualInput(hint: "")
+        viewModel.updateManualInput("  你好  ")
+        var submitted: String?
+        viewModel.onQuickTranslate = { text, _ in submitted = text }
+        XCTAssertTrue(viewModel.canQuickTranslate)
+        viewModel.quickTranslate(.chineseToEnglish)
+        XCTAssertEqual(submitted, "你好")
+        let request = TranslationRequest(text: "Hello")
+        viewModel.showLoading(for: request)
+        viewModel.showUnsupported("Unsupported", requestID: request.id)
+        viewModel.quickTranslate(.englishToChinese)
+        XCTAssertEqual(submitted, "Hello")
+    }
+
+    func testQuickTranslationRejectsEmptyOversizedAndStaleText() {
+        let viewModel = TranslationViewModel()
+        viewModel.onQuickTranslate = { _, _ in XCTFail("Must not submit invalid input") }
+        viewModel.showManualInput(hint: "")
+        XCTAssertFalse(viewModel.canQuickTranslate)
+        viewModel.quickTranslate(.englishToChinese)
+        viewModel.updateManualInput(String(repeating: "a", count: TranslationViewModel.maximumEditableCharacterCount + 1))
+        XCTAssertFalse(viewModel.canQuickTranslate)
+        viewModel.quickTranslate(.englishToChinese)
+        viewModel.showLoading(for: TranslationRequest(text: "Old text"))
+        viewModel.showRecognizingScreenshot()
+        XCTAssertFalse(viewModel.canQuickTranslate)
+        viewModel.quickTranslate(.chineseToEnglish)
+    }
+
+    func testManualLanguageChangeAndNewRequestClearQuickDirection() {
+        let viewModel = TranslationViewModel()
+        viewModel.showLoading(for: TranslationRequest(text: "Hello"))
+        viewModel.setQuickTranslationDirection(.englishToChinese)
+        var directionAtRetry: QuickTranslationDirection?
+        viewModel.onRetranslate = { _ in directionAtRetry = viewModel.quickTranslationDirection }
+        viewModel.retranslateWithCurrentLanguages()
+        XCTAssertNil(viewModel.quickTranslationDirection)
+        XCTAssertNil(directionAtRetry)
+        viewModel.setQuickTranslationDirection(.chineseToEnglish)
+        viewModel.showLoading(for: TranslationRequest(text: "New selection"))
+        XCTAssertNil(viewModel.quickTranslationDirection)
+    }
+
     private static func result(_ text: String) -> TranslationResult {
         TranslationResult(
             translatedText: text,
             sourceLanguage: Locale.Language(identifier: "en"),
             targetLanguage: Locale.Language(identifier: "zh-Hans")
         )
+    }
+}
+
+@MainActor
+final class TranslationCoordinatorRecoveryTests: XCTestCase {
+    private var defaults: UserDefaults!
+    private var suite: String!
+    private var settings: AppSettings!
+
+    override func setUp() async throws {
+        suite = "TranslateDotTests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suite)!
+        settings = AppSettings(defaults: defaults)
+    }
+
+    override func tearDown() async throws {
+        defaults.removePersistentDomain(forName: suite)
+    }
+
+    func testQuickDirectionsOverrideRoutingWithoutChangingSavedPreferences() async {
+        settings.sourceLanguageIdentifier = "de"
+        settings.targetLanguageIdentifier = "fr"
+        let saved = settings.routingPreferences
+        for direction in QuickTranslationDirection.allCases {
+            let viewModel = TranslationViewModel()
+            // Fixed-direction actions do not reverse even for a mismatching input.
+            let request = TranslationRequest(text: "Hello")
+            viewModel.showLoading(for: request)
+            let coordinator = TranslationCoordinator(viewModel: viewModel, settings: settings, checkAvailability: { _, _, _ in .installed })
+            await coordinator.submit(request, preferences: direction.preferences).value
+            XCTAssertEqual(coordinator.currentWork()?.route.source?.languageCode?.identifier,
+                           Locale.Language(identifier: direction.sourceIdentifier).languageCode?.identifier)
+            XCTAssertEqual(coordinator.currentWork()?.route.target.languageCode?.identifier,
+                           Locale.Language(identifier: direction.targetIdentifier).languageCode?.identifier)
+            XCTAssertEqual(settings.routingPreferences, saved)
+        }
+    }
+
+    func testUnsupportedDetectionFallsBackToInstalledEnglish() async {
+        let viewModel = TranslationViewModel()
+        let request = TranslationRequest(text: "bonjour")
+        viewModel.showLoading(for: request)
+        var checked: [String?] = []
+        let coordinator = TranslationCoordinator(viewModel: viewModel, settings: settings, checkAvailability: { source, _, _ in
+            checked.append(source?.languageCode?.identifier)
+            return source?.languageCode?.identifier == "en" ? .installed : .unsupported
+        })
+        await coordinator.submit(request).value
+        XCTAssertEqual(checked.first, "fr")
+        XCTAssertEqual(coordinator.currentWork()?.route.source?.languageCode?.identifier, "en")
+        XCTAssertNotNil(coordinator.configuration)
+        XCTAssertEqual(viewModel.state, .loading(original: "bonjour"))
+    }
+
+    func testFixedUnsupportedSourceDoesNotFallBack() async {
+        settings.sourceLanguageIdentifier = "cy"
+        let viewModel = TranslationViewModel()
+        let request = TranslationRequest(text: "Hello")
+        viewModel.showLoading(for: request)
+        var checks = 0
+        let coordinator = TranslationCoordinator(viewModel: viewModel, settings: settings, checkAvailability: { _, _, _ in
+            checks += 1
+            return .unsupported
+        })
+        await coordinator.submit(request).value
+        XCTAssertEqual(checks, 1)
+        XCTAssertNil(coordinator.currentWork())
+        XCTAssertEqual(viewModel.state, .unsupported(message: TranslationWorkflowError.unsupportedLanguagePair.userMessage))
+    }
+
+    func testSupportedFallbackStillRequiresExplicitDownload() async {
+        let viewModel = TranslationViewModel()
+        let request = TranslationRequest(text: "bonjour")
+        viewModel.showLoading(for: request)
+        let coordinator = TranslationCoordinator(viewModel: viewModel, settings: settings, checkAvailability: { source, _, _ in
+            source?.languageCode?.identifier == "en" ? .supported : .unsupported
+        })
+        await coordinator.submit(request).value
+        guard case .modelDownloadRequired = viewModel.state else { return XCTFail("Expected download action") }
+        XCTAssertNil(coordinator.configuration)
+        XCTAssertTrue(coordinator.currentWork()?.needsPreparation == true)
+        coordinator.downloadModelForCurrentRequest()
+        XCTAssertNotNil(coordinator.configuration)
+    }
+
+    func testSameLanguageFamilyIsRejectedBeforeFrameworkCheck() async {
+        settings.sourceLanguageIdentifier = "en-GB"
+        settings.targetLanguageIdentifier = "en-US"
+        settings.automaticallyReverseLanguages = false
+        let viewModel = TranslationViewModel()
+        let request = TranslationRequest(text: "Hello")
+        viewModel.showLoading(for: request)
+        let coordinator = TranslationCoordinator(viewModel: viewModel, settings: settings, checkAvailability: { _, _, _ in
+            XCTFail("Same-language pair should not reach framework")
+            return .installed
+        })
+        await coordinator.submit(request).value
+        XCTAssertEqual(viewModel.state, .failure(message: TranslationWorkflowError.sameLanguage.userMessage))
+    }
+
+    func testAllUnsupportedCandidatesStopWithAnEditableFailure() async {
+        let viewModel = TranslationViewModel()
+        let request = TranslationRequest(text: "bonjour")
+        viewModel.showLoading(for: request)
+        var checks = 0
+        let coordinator = TranslationCoordinator(viewModel: viewModel, settings: settings, checkAvailability: { _, _, _ in
+            checks += 1
+            return .unsupported
+        })
+        await coordinator.submit(request).value
+        XCTAssertGreaterThan(checks, 1)
+        XCTAssertLessThanOrEqual(checks, 4)
+        XCTAssertNil(coordinator.currentWork())
+        XCTAssertNil(coordinator.configuration)
+        XCTAssertTrue(viewModel.canTranslateFromEditor)
+    }
+
+    func testFrameworkFailureDoesNotTryOtherLanguages() async {
+        let viewModel = TranslationViewModel()
+        let request = TranslationRequest(text: "bonjour")
+        viewModel.showLoading(for: request)
+        let coordinator = TranslationCoordinator(viewModel: viewModel, settings: settings, checkAvailability: { _, _, _ in .installed })
+        await coordinator.submit(request).value
+        guard let work = coordinator.currentWork() else { return XCTFail("Expected work") }
+        coordinator.translationDidFail(work, failure: .framework)
+        XCTAssertNil(coordinator.currentWork())
+        XCTAssertNil(coordinator.configuration)
+        XCTAssertEqual(viewModel.state, .failure(message: TranslationWorkflowError.frameworkFailure.userMessage))
+    }
+
+    func testCancelledDownloadDoesNotTryOtherLanguages() async {
+        let viewModel = TranslationViewModel()
+        let request = TranslationRequest(text: "bonjour")
+        viewModel.showLoading(for: request)
+        let coordinator = TranslationCoordinator(viewModel: viewModel, settings: settings, checkAvailability: { _, _, _ in .supported })
+        await coordinator.submit(request).value
+        coordinator.downloadModelForCurrentRequest()
+        guard let work = coordinator.currentWork() else { return XCTFail("Expected work") }
+        coordinator.translationWasCancelled(work)
+        XCTAssertNil(coordinator.currentWork())
+        XCTAssertNil(coordinator.configuration)
+        XCTAssertTrue(viewModel.canTranslateFromEditor)
+    }
+
+    func testOldPreflightCannotReplaceNewRequest() async {
+        let viewModel = TranslationViewModel()
+        let first = TranslationRequest(text: "bonjour")
+        let second = TranslationRequest(text: "Hello")
+        viewModel.showLoading(for: first)
+        let checkingFirst = expectation(description: "First preflight started")
+        var firstCheck: CheckedContinuation<LanguageAvailability.Status, Never>?
+        let coordinator = TranslationCoordinator(viewModel: viewModel, settings: settings, checkAvailability: { _, _, text in
+            if text == first.text {
+                return await withCheckedContinuation { continuation in
+                    firstCheck = continuation
+                    checkingFirst.fulfill()
+                }
+            }
+            return .installed
+        })
+        let firstTask = coordinator.submit(first)
+        await fulfillment(of: [checkingFirst], timeout: 2)
+        viewModel.showLoading(for: second)
+        await coordinator.submit(second).value
+        firstCheck?.resume(returning: .unsupported)
+        await firstTask.value
+        XCTAssertEqual(coordinator.currentWork()?.request.id, second.id)
+        XCTAssertNotNil(coordinator.configuration)
+        XCTAssertEqual(viewModel.state, .loading(original: "Hello"))
+    }
+
+    func testRuntimeRecoveryIgnoresCancellationFromReplacedAttempt() async {
+        let viewModel = TranslationViewModel()
+        let request = TranslationRequest(text: "bonjour")
+        viewModel.showLoading(for: request)
+        let recovered = expectation(description: "Fallback preflight completed")
+        var checks = 0
+        let coordinator = TranslationCoordinator(viewModel: viewModel, settings: settings, checkAvailability: { _, _, _ in
+            checks += 1
+            if checks == 2 { recovered.fulfill() }
+            return .installed
+        })
+        await coordinator.submit(request).value
+        guard let first = coordinator.currentWork() else { return XCTFail("Expected first attempt") }
+        coordinator.translationDidFail(first, failure: .unsupportedLanguage)
+        await fulfillment(of: [recovered], timeout: 2)
+        guard let replacement = coordinator.currentWork() else { return XCTFail("Expected recovery attempt") }
+        XCTAssertNotEqual(first.id, replacement.id)
+        coordinator.translationWasCancelled(first)
+        coordinator.translationDidFail(first, failure: .framework)
+        XCTAssertEqual(coordinator.currentWork(), replacement)
+        XCTAssertNotNil(coordinator.configuration)
     }
 }

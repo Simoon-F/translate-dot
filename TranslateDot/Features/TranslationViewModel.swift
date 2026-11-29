@@ -10,6 +10,7 @@ enum TranslationCopyTarget: Equatable {
 
 enum TranslationViewState: Equatable {
     case idle
+    case readiness
     case recognizingScreenshot
     case loading(original: String)
     case preparing(original: String)
@@ -25,10 +26,23 @@ enum TranslationViewState: Equatable {
 
 @MainActor
 final class TranslationViewModel: ObservableObject {
-    @Published private(set) var state: TranslationViewState = .idle
+    @Published private(set) var state: TranslationViewState = .idle {
+        didSet { onPanelLayoutChanged?() }
+    }
+    @Published var isPinned = false
+    @Published var compactReadingMode = false { didSet { onPanelLayoutChanged?() } }
+    @Published private(set) var history = SessionHistory()
+    @Published private(set) var metrics = SessionMetrics()
+    @Published private(set) var engineName = "Apple Translation"
+    @Published private(set) var canReplaceSelection = false
+    @Published private(set) var canUndoReplacement = false
+    @Published private(set) var actionMessage: String?
+    @Published private(set) var hasCaptureRegion = false
+    private var activeRequest: TranslationRequest?
     @Published private(set) var draftOriginal = ""
     @Published private(set) var manualInputText = ""
     @Published private(set) var isRetranslating = false
+    @Published private(set) var quickTranslationDirection: QuickTranslationDirection?
     private(set) var sourceLanguageIdentifier: String?
     private(set) var targetLanguageIdentifier: String?
 
@@ -39,9 +53,21 @@ final class TranslationViewModel: ObservableObject {
     var onOpenScreenCaptureSettings: (() -> Void)?
     var onRetryScreenCapture: (() -> Void)?
     var onRetranslate: ((String) -> Void)?
+    var onQuickTranslate: ((String, QuickTranslationDirection) -> Void)?
     var onManualTranslate: ((String) -> Void)?
     var onDownloadModel: (() -> Void)?
     var onDismiss: (() -> Void)?
+    var onPanelLayoutChanged: (() -> Void)?
+    var onShowInput: (() -> Void)?
+    var onPasteInput: (() -> Void)?
+    var onScreenshot: (() -> Void)?
+    var onReadiness: (() -> Void)?
+    var onBackupTranslate: (() -> Void)?
+    var onBackupSettings: (() -> Void)?
+    var onReplaceSelection: (() -> Void)?
+    var onUndoReplacement: (() -> Void)?
+    var onSelectHistory: ((SessionHistoryEntry) -> Void)?
+    var onRepeatCapture: (() -> Void)?
 
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.simon.translatedot", category: "ViewModel")
     private let pasteboard: NSPasteboard
@@ -54,9 +80,16 @@ final class TranslationViewModel: ObservableObject {
 
     func showLoading(for request: TranslationRequest) {
         activeTask?.cancel()
+        if let activeRequest { metrics.cancel(activeRequest) }
         currentRequestID = request.id
+        activeRequest = request
+        metrics.start(request)
+        actionMessage = nil
+        canReplaceSelection = false
+        engineName = "Apple Translation"
         draftOriginal = request.text
         isRetranslating = false
+        quickTranslationDirection = nil
         sourceLanguageIdentifier = nil
         targetLanguageIdentifier = nil
         state = .loading(original: request.text)
@@ -69,7 +102,11 @@ final class TranslationViewModel: ObservableObject {
             return
         }
         activeTask?.cancel()
+        if let activeRequest { metrics.cancel(activeRequest) }
         currentRequestID = request.id
+        activeRequest = request
+        metrics.start(request)
+        actionMessage = nil
         draftOriginal = request.text
         isRetranslating = true
         logger.debug("Retranslation started without replacing the current result")
@@ -85,6 +122,7 @@ final class TranslationViewModel: ObservableObject {
     func showPreparing(for request: TranslationRequest) {
         guard currentRequestID == request.id else { return }
         guard !isRetranslating else { return }
+        metrics.excludePreparationLatency(request)
         state = .preparing(original: request.text)
         logger.debug("State changed to preparing")
     }
@@ -104,18 +142,7 @@ final class TranslationViewModel: ObservableObject {
                 let result = try await operation()
                 try Task.checkCancellation()
                 guard self.currentRequestID == request.id else { return }
-                let elapsed = request.createdAt.duration(to: .now)
-                self.logger.info("Translation request completed in \(String(describing: elapsed), privacy: .public)")
-                self.isRetranslating = false
-                self.sourceLanguageIdentifier = Self.speechIdentifier(for: result.sourceLanguage)
-                self.targetLanguageIdentifier = Self.speechIdentifier(for: result.targetLanguage)
-                self.state = .success(
-                    original: request.text,
-                    translated: result.translatedText,
-                    source: Self.displayName(result.sourceLanguage, fallback: sourceLabel),
-                    target: Self.displayName(result.targetLanguage, fallback: targetLabel),
-                    copied: nil
-                )
+                self.showSuccess(result, for: request, sourceLabel: sourceLabel, targetLabel: targetLabel)
             } catch is CancellationError {
                 self.logger.debug("Translation request cancelled")
             } catch let error as TranslationWorkflowError {
@@ -143,9 +170,13 @@ final class TranslationViewModel: ObservableObject {
         _ result: TranslationResult,
         for request: TranslationRequest,
         sourceLabel: String,
-        targetLabel: String
+        targetLabel: String,
+        engine: String = "Apple Translation"
     ) {
         guard currentRequestID == request.id else { return }
+        metrics.finish(request, succeeded: true)
+        history.append(original: request.text, result: result, direction: quickTranslationDirection, engine: engine)
+        engineName = engine
         draftOriginal = request.text
         isRetranslating = false
         let elapsed = request.createdAt.duration(to: .now)
@@ -192,10 +223,10 @@ final class TranslationViewModel: ObservableObject {
         state = .noSelection(message: message)
     }
 
-    func showManualInput(hint: String) {
+    func showManualInput(hint: String, text: String = "") {
         cancelAndResetRequest()
         isRetranslating = false
-        manualInputText = ""
+        manualInputText = text
         state = .manualInput(hint: hint)
         logger.debug("State changed to manual input")
     }
@@ -203,6 +234,7 @@ final class TranslationViewModel: ObservableObject {
     func showFailure(_ message: String, requestID: UUID? = nil) {
         if let requestID, currentRequestID != requestID { return }
         if requestID == nil { cancelAndResetRequest() }
+        else if let activeRequest { metrics.finish(activeRequest, succeeded: false) }
         isRetranslating = false
         state = .failure(message: message)
     }
@@ -210,6 +242,7 @@ final class TranslationViewModel: ObservableObject {
     func showUnsupported(_ message: String, requestID: UUID? = nil) {
         if let requestID, currentRequestID != requestID { return }
         if requestID == nil { cancelAndResetRequest() }
+        else if let activeRequest { metrics.finish(activeRequest, succeeded: false) }
         isRetranslating = false
         state = .unsupported(message: message)
     }
@@ -222,6 +255,7 @@ final class TranslationViewModel: ObservableObject {
         targetLabel: String
     ) {
         guard currentRequestID == request.id else { return }
+        metrics.excludePreparationLatency(request)
         draftOriginal = request.text
         isRetranslating = false
         state = .modelDownloadRequired(
@@ -250,12 +284,21 @@ final class TranslationViewModel: ObservableObject {
 
     var canRetranslate: Bool {
         guard !isRetranslating else { return false }
-        guard case .success(let original, _, _, _, _) = state else { return false }
         let trimmedDraft = draftOriginal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDraft.isEmpty,
+              trimmedDraft.count <= Self.maximumEditableCharacterCount else { return false }
+        if canRetryCurrentRequest { return true }
+        guard case .success(let original, _, _, _, _) = state else { return false }
         let trimmedOriginal = original.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmedDraft.isEmpty
-            && trimmedDraft.count <= Self.maximumEditableCharacterCount
-            && trimmedDraft != trimmedOriginal
+        return trimmedDraft != trimmedOriginal
+    }
+
+    var canRetryCurrentRequest: Bool {
+        guard currentRequestID != nil else { return false }
+        switch state {
+        case .failure, .unsupported: return true
+        default: return false
+        }
     }
 
     var isDraftTooLong: Bool {
@@ -284,6 +327,7 @@ final class TranslationViewModel: ObservableObject {
     /// Retranslates the visible content with the current language settings,
     /// used after the user changes languages directly in the panel.
     func retranslateWithCurrentLanguages() {
+        quickTranslationDirection = nil
         if isManualEditMode {
             submitManualInput()
             return
@@ -291,6 +335,28 @@ final class TranslationViewModel: ObservableObject {
         let text = draftOriginal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         onRetranslate?(text)
+    }
+
+    var canQuickTranslate: Bool {
+        let text = activeOriginalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= Self.maximumEditableCharacterCount else { return false }
+        switch state {
+        case .manualInput, .loading, .preparing, .success, .modelDownloadRequired:
+            return true
+        case .failure, .unsupported:
+            return canRetryCurrentRequest
+        default:
+            return false
+        }
+    }
+
+    func quickTranslate(_ direction: QuickTranslationDirection) {
+        guard canQuickTranslate else { return }
+        onQuickTranslate?(activeOriginalText.trimmingCharacters(in: .whitespacesAndNewlines), direction)
+    }
+
+    func setQuickTranslationDirection(_ direction: QuickTranslationDirection) {
+        quickTranslationDirection = direction
     }
 
     func updateManualInput(_ text: String) {
@@ -359,6 +425,12 @@ final class TranslationViewModel: ObservableObject {
     }
 
     private func copy(_ target: TranslationCopyTarget) {
+        if target == .original, canRetryCurrentRequest {
+            guard !draftOriginal.isEmpty else { return }
+            pasteboard.clearContents()
+            pasteboard.setString(draftOriginal, forType: .string)
+            return
+        }
         guard case .success(let original, let translated, let source, let targetLanguage, _) = state else { return }
         pasteboard.clearContents()
         pasteboard.setString(target == .original ? draftOriginal : translated, forType: .string)
@@ -397,9 +469,80 @@ final class TranslationViewModel: ObservableObject {
         onDismiss?()
     }
 
+    var hasRecoveryActions: Bool {
+        switch state {
+        case .failure, .unsupported, .permissionRequired, .screenCapturePermissionRequired, .noSelection, .manualInput, .modelDownloadRequired:
+            return true
+        default: return false
+        }
+    }
+
+    var minimumPanelSize: CGSize {
+        if showsCompactResult { return CGSize(width: 420, height: 260) }
+        return CGSize(width: 520, height: hasRecoveryActions ? 500 : 440)
+    }
+
+    var showsCompactResult: Bool {
+        if case .success = state { return compactReadingMode }
+        return false
+    }
+
+    var translationText: String? {
+        guard case .success(_, let translated, _, _, _) = state else { return nil }
+        return translated
+    }
+
+    var canReplaceCurrentTranslation: Bool {
+        guard canReplaceSelection, !isRetranslating,
+              case .success(let original, _, _, _, _) = state else { return false }
+        return draftOriginal.trimmingCharacters(in: .whitespacesAndNewlines)
+            == original.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func setReplacementAvailable(_ available: Bool) { canReplaceSelection = available }
+    func setUndoAvailable(_ available: Bool) { canUndoReplacement = available }
+    func setCaptureRegionAvailable(_ available: Bool) { hasCaptureRegion = available }
+    func setActionMessage(_ message: String?) { actionMessage = message }
+    func setEngineName(_ name: String) { engineName = name }
+
+    func showReadiness() {
+        cancelAndResetRequest()
+        isRetranslating = false
+        state = .readiness
+    }
+
+    func showRecognizedText(_ text: String) {
+        showManualInput(hint: L10n.text("ocr.copied", "Text copied. Edit it or translate when needed.", "文字已复制，可编辑后继续翻译。"), text: text)
+        copyManualOriginal()
+        actionMessage = L10n.text("ocr.copied_short", "Recognized text copied", "识别文字已复制")
+    }
+
+    func restoreHistory(_ entry: SessionHistoryEntry) {
+        cancelAndResetRequest()
+        let request = TranslationRequest(text: entry.original)
+        currentRequestID = request.id
+        activeRequest = request
+        draftOriginal = entry.original
+        quickTranslationDirection = entry.direction
+        engineName = entry.engine
+        sourceLanguageIdentifier = Self.speechIdentifier(for: entry.result.sourceLanguage)
+        targetLanguageIdentifier = Self.speechIdentifier(for: entry.result.targetLanguage)
+        isRetranslating = false
+        state = .success(original: entry.original, translated: entry.result.translatedText,
+                         source: Self.displayName(entry.result.sourceLanguage, fallback: ""),
+                         target: Self.displayName(entry.result.targetLanguage, fallback: ""), copied: nil)
+    }
+
+    func clearHistory() { history.clear() }
+
     private func cancelAndResetRequest() {
         cancelActiveTranslation()
+        if let activeRequest { metrics.cancel(activeRequest) }
         currentRequestID = nil
+        activeRequest = nil
+        canReplaceSelection = false
+        actionMessage = nil
+        quickTranslationDirection = nil
         sourceLanguageIdentifier = nil
         targetLanguageIdentifier = nil
     }

@@ -15,10 +15,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let hotKeys = HotKeyManager(
             selectionAction: { [weak state] in state?.translateSelection() },
-            screenshotAction: { [weak state] in state?.translateScreenshot() }
+            screenshotAction: { [weak state] in state?.translateScreenshot() },
+            inputAction: { [weak state] in state?.showInput() },
+            ocrAction: { [weak state] in state?.translateScreenshot(extractOnly: true) },
+            repeatAction: { [weak state] in state?.repeatLastCapture() }
         )
         hotKeyManager = hotKeys
 
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            state.showReadinessOnFirstLaunch()
+        }
         if let message = hotKeys.registrationErrorMessage {
             state.showHotKeyFailure(message)
         }
@@ -46,6 +52,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func translateScreenshot() {
         appState?.translateScreenshot()
     }
+
+    func translateInput() { appState?.showInput() }
+    func extractScreenshotText() { appState?.translateScreenshot(extractOnly: true) }
+    func repeatCapture() { appState?.repeatLastCapture() }
+    func showReadiness() { appState?.showReadiness() }
 
     func activateSettingsWindow() {
         NSApp.activate(ignoringOtherApps: true)

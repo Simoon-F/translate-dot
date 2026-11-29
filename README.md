@@ -8,9 +8,9 @@
 ![Swift](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)
 ![Xcode](https://img.shields.io/badge/Xcode-16%2B-147EFB?logo=xcode&logoColor=white)
 ![Translation](https://img.shields.io/badge/Translation-Apple%20Translation-blue)
-![Privacy](https://img.shields.io/badge/Privacy-100%25%20on--device-success)
+![Privacy](https://img.shields.io/badge/Privacy-Local%20by%20default-success)
 
-**轻量、完全本地的 macOS 划词与截图翻译工具**
+**轻量、默认本地的 macOS 划词与截图翻译工具**
 
 在任意应用中选中文本，译文即刻显示在选区旁的悬浮面板中。
 
@@ -37,7 +37,7 @@
 
 ## 概述
 
-TranslateDot 是一款原生 macOS 菜单栏应用。它通过 Accessibility API 读取当前应用中的选中文本，调用 Apple Translation framework 在本机完成翻译，并以非激活式悬浮面板呈现结果——全程不打断当前工作流，不依赖任何云端翻译服务。
+TranslateDot 是一款原生 macOS 菜单栏应用。它通过 Accessibility API 读取当前应用中的选中文本，调用 Apple Translation framework 在本机完成翻译，并以非激活式悬浮面板呈现结果。默认翻译与 OCR 完全在本机运行；可主动配置本地或 HTTPS 备用翻译服务。
 
 核心链路：**选中文本或框选屏幕区域 → 按快捷键 → 本地识别与翻译 → 悬浮显示**。
 
@@ -61,7 +61,38 @@ TranslateDot 是一款原生 macOS 菜单栏应用。它通过 Accessibility API
 - 新请求自动取消旧请求，过期结果不会覆盖当前结果
 - 翻译窗口默认 640 × 500，可拖拽右下角调整大小并自动记忆
 - 原文可直接编辑并重新翻译（支持 ⌘Return），原文与译文均可单独复制
+- 顶部“英转中”“中转英”一键按固定方向翻译当前原文，面板获得键盘焦点后可用 ⌘1、⌘2；不会改写设置中的默认语言
 - 界面完整支持简体中文与英文，跟随 macOS 应用语言设置
+
+### 阅读、写作和连续操作
+
+- 窗口顶部可切换精简阅读、置顶及最近 20 条会话记录。精简模式折叠原文；输入、错误处理时自动展开。置顶后点击其他应用不会自动隐藏，Esc 或关闭按钮仍可收起。
+- 划词取自可编辑字段且支持安全回填时，译文下方会出现“替换原文”。回填前核对原选区；选区变化或宿主不支持时，复制译文供手动粘贴。文档未继续改动时可“撤销回填”，避免覆盖之后的编辑。
+- “截图提取文字”仅运行本地 OCR，识别结果复制到剪贴板，并保留在编辑区供继续处理。
+- “重译上次区域”复用上次截图的显示器和区域，无需再次框选；上次为提字操作时继续提字。显示器移除或选区超出当前分辨率时提示重新选择，不持续截屏。
+- 错误页提供输入、粘贴、截图和备用引擎入口。设置及窗口顶部的“就绪检查”可以复检权限和中英模型；窗口内还显示本次运行的成功、失败、取消和结果耗时统计，不记录原文。
+
+| 默认快捷键 | 功能 |
+| --- | --- |
+| ⌥D | 划词翻译 |
+| ⌥S | 截图翻译 |
+| ⌥A | 打开输入翻译 |
+| ⌥⇧S | 截图提取文字 |
+| ⌥⇧R | 复用上次截图区域 |
+| ⌘1 / ⌘2 | 面板内英转中 / 中转英 |
+| ⌘⇧C | 面板内复制译文 |
+| ⌘P | 面板置顶 / 取消置顶 |
+| ⌘⇧M | 切换精简阅读 |
+| ⌘⇧Return | 替换原选区（可用时） |
+| ⌘⌥Z | 撤销回填（可用时） |
+
+前五项全局快捷键可在设置中自定义；面板内快捷键需要面板拥有键盘焦点。
+
+### 可选备用引擎
+
+在设置的“备用引擎”中启用，填写接口完整地址和已安装/可用的模型名。使用本机 Ollama 时地址为 `http://localhost:11434/v1/chat/completions`；远程服务必须使用 HTTPS。本应用不自动安装 Ollama 或下载模型。
+
+需要密钥的服务可输入 API Key 并保存到钥匙串；本机无认证服务可留空。点击“使用 hello 测试”验证连接。主流程始终优先使用 Apple，本地或远程备用翻译均由用户主动点击触发，不会在后台自动发送原文。
 
 ## 系统要求
 
@@ -82,7 +113,7 @@ TranslateDot 是一款原生 macOS 菜单栏应用。它通过 Accessibility API
 4. 点击 Run。应用启动后仅在菜单栏显示字符气泡图标。
 5. 在 TextEdit 等应用中选中文本并按 **⌥D**；无法选中的图片、PDF 或视频字幕可按 **⌥S** 框选截图翻译。
 6. 首次使用时，按面板提示前往"系统设置 → 隐私与安全性 → 辅助功能"启用 TranslateDot，返回原应用后重新选择文本并再次按 **⌥D**。
-7. 若对应语言模型尚未安装，macOS 会弹出系统下载/授权界面，完成后翻译自动继续。
+7. 首次启动会显示就绪检查，按需启用划词、录屏权限及下载中英模型。模型未安装时先展示下载入口，点击后才出现系统下载界面。
 
 ### 命令行构建与测试
 
@@ -100,6 +131,58 @@ xcodebuild -project TranslateDot.xcodeproj \
   CODE_SIGNING_ALLOWED=NO test
 ```
 
+### GitHub Actions 正式发布
+
+当前开发版本为 `VERSION` 文件中的 **1.5.0**。正式发行版本以 Actions 中输入的版本号为准，脚本会将它写入应用版本和安装包文件名；构建号使用 GitHub Run Number。不要将本地测试包的旧版本号当作正式 Release 版本。
+
+在 GitHub 仓库的 **Settings → Environments → release** 中配置以下值（也可使用同名 Repository Secrets / Variables）：
+
+| 类型 | 名称 | 内容 |
+| --- | --- | --- |
+| Secret | `MACOS_CERTIFICATE_P12_BASE64` | 包含证书与私钥的 Developer ID `.p12` 的 Base64 编码 |
+| Secret | `MACOS_CERTIFICATE_PASSWORD` | 该 `.p12` 的导入密码 |
+| Secret | `APP_STORE_CONNECT_API_KEY` | 团队 API Key `.p8` 的完整内容 |
+| Variable | `APPLE_TEAM_ID` | Developer Team ID |
+| Variable | `APP_STORE_CONNECT_KEY_ID` | API Key ID |
+| Variable | `APP_STORE_CONNECT_ISSUER_ID` | 团队 API Key 的 Issuer UUID |
+
+Base64 是编码，不是加密，证书编码和私钥均不能提交到仓库。可通过 GitHub CLI 从文件直接设置 Secret，避免生成要提交的密钥文件：
+
+```bash
+base64 -i /path/to/DeveloperID.p12 | gh secret set MACOS_CERTIFICATE_P12_BASE64 --env release
+gh secret set MACOS_CERTIFICATE_PASSWORD --env release
+gh secret set APP_STORE_CONNECT_API_KEY --env release < /path/to/AuthKey_YOUR_KEY_ID.p8
+```
+
+将代码合入默认分支后，打开 **Actions → Build DMG & Release → Run workflow**，输入 `1.5.0` 等尚未发布的三段数字版本号。流程会：
+
+1. 在 macOS Runner 的临时钥匙串中导入签名身份和公证凭据。
+2. 调用通用 `scripts/package_macos.sh`，构建 Intel / Apple Silicon 通用版本，完成 Developer ID 签名、公证及票据验证。
+3. 清除临时钥匙串、证书和 API Key 文件，仅上传经过验证的 DMG / ZIP。
+4. 在不接触签名私钥的独立发布任务中创建 tag 和 GitHub Release，并自动生成发布说明。
+
+缺少凭据、签名或公证失败时会停止发布，正式发布不会退回临时签名。可在 `release` Environment 配置默认分支限制和所需审核规则。流程无需将团队账号、证书指纹或实际密钥写入脚本。
+
+### 本地打包（可选）
+
+保留 `.sh` 是为了让本地和 Actions 共用一套打包逻辑。仓库只包含通用脚本与空的配置示例：
+
+```bash
+cp .env.signing.example .env.signing.local
+```
+
+在本机已导入 Developer ID 证书、保存公证凭据的前提下，在被 Git 忽略的 `.env.signing.local` 中填写 `SIGNING_IDENTITY`（证书 SHA-1 或名称）、`SIGNING_TEAM_ID` 和 `NOTARYTOOL_PROFILE`，然后运行：
+
+```bash
+./scripts/package_macos.sh
+# 或指定版本和构建号
+./scripts/package_macos.sh --version 1.5.0 --build 2
+```
+
+脚本默认提示版本号，生成 `dist/TranslateDot.app`、`dist/TranslateDot-1.5.0-macOS.zip` 和 `.dmg`。只做本地签名可添加 `--sign-only`；此模式不会生成可正式分发的公证 DMG。`.env.signing.local` 不应填写私钥内容或证书密码，本机凭据由钥匙串管理；Actions 通过环境变量注入，不读取本地配置文件。
+
+签名和公证不能跳过首次辅助功能、录屏授权。从临时签名旧版切换到 Developer ID 版可能需要重新授权一次；之后保持相同 Bundle ID、签名团队，并覆盖安装到 `/Applications/TranslateDot.app`。
+
 ## 系统权限说明
 
 macOS 不允许普通应用直接读取其他应用的当前选区。TranslateDot 使用 `AXFocusedUIElement`、`AXSelectedText`、`AXSelectedTextRange` 与 `AXBoundsForRange`，且仅在用户主动按下快捷键时读取当前选区及其位置；权限被拒绝或撤销时，应用会显示引导界面，不会崩溃。
@@ -108,11 +191,13 @@ macOS 不允许普通应用直接读取其他应用的当前选区。TranslateDo
 
 ## 隐私
 
-- 翻译由 Apple Translation framework 与系统本地语言模型完成，不接入云端翻译 API，无需 API Key
+- 默认由 Apple Translation framework 与系统本地模型完成翻译，无需 API Key
+- 备用引擎默认关闭；只有主动点击“使用备用引擎”时才向配置的服务发送当前原文，截图图片不会发送
+- 备用引擎支持本机 Ollama 及兼容 Chat Completions 的 HTTPS 接口；API Key 保存到 macOS 钥匙串，配置文件中不含密钥
 - 截图 OCR 使用 Apple Vision 在本机完成，截图不会上传，也不会保存
-- 不保存翻译历史、原文或译文
+- 最近 20 条翻译仅保留在本次会话的内存中，可主动清空，退出应用即清除，不写入磁盘
 - 日志仅记录权限状态、错误类型、状态切换与请求耗时，不记录选择内容
-- 直接取词失败时短暂调用原应用的复制命令，读取后恢复原剪贴板，原文不会保留在剪贴板中；仅当点击"复制译文"后译文才会进入系统剪贴板
+- 直接取词失败时短暂调用原应用的复制命令，读取后恢复原剪贴板，原文不会保留在剪贴板中；仅显式复制、截图提字或回填失败转为复制时，才更新剪贴板
 
 ## 故障排查
 
@@ -152,4 +237,4 @@ tccutil reset Accessibility com.simon.translatedot
 ## Roadmap
 
 - [ ] 登录时启动
-- [ ] Developer ID 签名、公证与直接分发流程
+- [x] Developer ID 签名、公证与直接分发流程

@@ -7,6 +7,10 @@ struct SettingsView: View {
 
     var body: some View {
         TabView {
+            ReadinessView()
+                .tabItem { Label(L10n.text("readiness.tab", "Readiness", "就绪检查"), systemImage: "checkmark.shield") }
+            BackupEngineSettingsView(settings: settings)
+                .tabItem { Label(L10n.text("backup.title", "Backup engine", "备用引擎"), systemImage: "network") }
             translationSettings
                 .tabItem {
                     Label(
@@ -94,6 +98,9 @@ struct SettingsView: View {
                     L10n.string("settings.screenshot_shortcut", defaultValue: "Screenshot Translation"),
                     name: .translateScreenshot
                 )
+                KeyboardShortcuts.Recorder(L10n.text("menu.input", "Typed translation", "输入翻译"), name: .translateInput)
+                KeyboardShortcuts.Recorder(L10n.text("menu.ocr", "Extract screenshot text", "截图提取文字"), name: .extractScreenshotText)
+                KeyboardShortcuts.Recorder(L10n.text("menu.repeat_capture", "Repeat last capture", "重译上次区域"), name: .repeatCapture)
             } header: {
                 Text(L10n.string("settings.shortcuts", defaultValue: "Keyboard Shortcut"))
             } footer: {
@@ -101,6 +108,10 @@ struct SettingsView: View {
                     "settings.shortcut_footer",
                     defaultValue: "Use selection translation for selectable text, or drag an area with screenshot translation."
                 ))
+            }
+
+            Section {
+                Toggle(L10n.text("settings.compact", "Compact reading results", "默认精简阅读结果"), isOn: $settings.compactReadingMode)
             }
 
             Section {

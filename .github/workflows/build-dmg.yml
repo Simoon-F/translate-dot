@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本号，例如 1.2.3（将创建 tag v1.2.3 并发布 Release）'
+        description: '发布版本（三段数字，例如 1.5.0），创建对应 tag 和 Release'
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-v${{ inputs.version }}
@@ -17,115 +17,191 @@ concurrency:
 
 jobs:
   build-dmg:
-    runs-on: macos-latest
+    # Only reviewed code on the default branch can access release credentials.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: macos-15
+    timeout-minutes: 60
+    environment: release
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
     env:
       VERSION: ${{ inputs.version }}
-      APP_PATH: .build/DerivedData/Build/Products/Release/TranslateDot.app
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # changelogithub 需要完整提交历史和 tag 来生成变更日志
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: 校验版本号
+      - name: Validate version and release tag
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
-            echo "::error::版本号必须是 semver 格式，例如 1.2.3（当前输入：$VERSION）"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo '::error::版本号必须为三段数字，例如 1.5.0'
             exit 1
           fi
-          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
-            echo "::error::远端已存在 tag v$VERSION，请换一个版本号"
+          REMOTE_TAGS=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v$VERSION" --jq '.[].ref')
+          if printf '%s\n' "$REMOTE_TAGS" | grep -Fxq "refs/tags/v$VERSION"; then
+            echo '::error::远端已存在此版本的 tag，请选择新版本号'
             exit 1
           fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: 写入版本号到 Info.plist
+      - name: Select Xcode 26 or newer
+        shell: bash
         run: |
-          plutil -replace CFBundleShortVersionString -string "$VERSION" TranslateDot/Resources/Info.plist
-          plutil -replace CFBundleVersion -string "$VERSION" TranslateDot/Resources/Info.plist
+          DEVELOPER_DIRECTORY=$(python3 - <<'PY'
+          import glob, plistlib
+          candidates = []
+          for path in glob.glob('/Applications/Xcode*.app'):
+              if 'beta' in path.lower() or '_rc' in path.lower():
+                  continue
+              try:
+                  with open(path + '/Contents/Info.plist', 'rb') as f:
+                      version = plistlib.load(f)['CFBundleShortVersionString']
+                  parts = tuple(int(p) for p in version.split('.'))
+                  if parts[0] >= 26:
+                      candidates.append((parts, path))
+              except (OSError, ValueError, KeyError):
+                  continue
+          if not candidates:
+              raise SystemExit('Xcode 26+ is required by the Translation APIs used by this app')
+          print(max(candidates)[1] + '/Contents/Developer')
+          PY
+          )
+          echo "DEVELOPER_DIR=$DEVELOPER_DIRECTORY" >> "$GITHUB_ENV"
 
-      - name: Show Xcode version
-        run: xcodebuild -version
-
-      # 说明：这里使用 ad-hoc 签名（CODE_SIGN_IDENTITY=-）而不是完全跳过签名。
-      # macOS 的 TCC（辅助功能权限）对完全未签名的 app 不可靠：即使系统设置里
-      # 开关已打开，AXIsProcessTrusted 也可能一直返回 false。ad-hoc 签名的
-      # app 可以正常授予辅助功能权限，且覆盖安装到同一路径后授权仍然保留。
-      - name: Build (Release)
+      - name: Import signing certificate and notarization credentials
+        shell: bash
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          SIGNING_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          NOTARY_KEY_ID: ${{ vars.APP_STORE_CONNECT_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ vars.APP_STORE_CONNECT_ISSUER_ID }}
         run: |
-          set -o pipefail
-          xcodebuild -project TranslateDot.xcodeproj \
-            -scheme TranslateDot \
-            -configuration Release \
-            -destination 'platform=macOS' \
-            -derivedDataPath .build/DerivedData \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY=- \
-            CODE_SIGNING_REQUIRED=YES \
-            DEVELOPMENT_TEAM= \
-            build | tee build.log
+          for NAME in CERTIFICATE_BASE64 CERTIFICATE_PASSWORD NOTARY_API_KEY SIGNING_TEAM_ID NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            if [[ -z "${!NAME}" ]]; then
+              echo "::error::缺少签名配置 $NAME，请按 README 配置 release Environment 的 Secrets / Variables"
+              exit 1
+            fi
+          done
+          if [[ ! "$SIGNING_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || \
+             [[ ! "$NOTARY_KEY_ID" =~ ^[A-Z0-9]{10,}$ ]] || \
+             [[ ! "$NOTARY_ISSUER_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+            echo '::error::Team ID、Key ID 或 Issuer ID 格式不正确'
+            exit 1
+          fi
+          umask 077
+          SIGNING_DIRECTORY=$(mktemp -d "$RUNNER_TEMP/translatedot-signing.XXXXXX")
+          SIGNING_KEYCHAIN="$SIGNING_DIRECTORY/signing.keychain-db"
+          # Record paths before import so the always() cleanup also covers failures.
+          echo "SIGNING_DIRECTORY=$SIGNING_DIRECTORY" >> "$GITHUB_ENV"
+          echo "SIGNING_KEYCHAIN=$SIGNING_KEYCHAIN" >> "$GITHUB_ENV"
+          export SIGNING_DIRECTORY
+          python3 - <<'PY'
+          import base64, os
+          from pathlib import Path
+          directory = Path(os.environ['SIGNING_DIRECTORY'])
+          try:
+              data = base64.b64decode(''.join(os.environ['CERTIFICATE_BASE64'].split()), validate=True)
+          except ValueError:
+              raise SystemExit('Invalid certificate Base64')
+          (directory / 'certificate.p12').write_bytes(data)
+          (directory / 'api-key.p8').write_text(os.environ['NOTARY_API_KEY'])
+          PY
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$SIGNING_KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$SIGNING_KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$SIGNING_KEYCHAIN"
+          security import "$SIGNING_DIRECTORY/certificate.p12" -k "$SIGNING_KEYCHAIN" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASSWORD" "$SIGNING_KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$SIGNING_KEYCHAIN" "$HOME/Library/Keychains/login.keychain-db"
+          SIGNING_IDENTITY=$(security find-identity -v -p codesigning "$SIGNING_KEYCHAIN" | python3 -c '
+          import os, re, sys
+          team = os.environ["SIGNING_TEAM_ID"]
+          identities = [re.search(r"\b[0-9A-Fa-f]{40}\b", line).group() for line in sys.stdin
+                        if "Developer ID Application:" in line and "(" + team + ")\"" in line
+                        and re.search(r"\b[0-9A-Fa-f]{40}\b", line)]
+          if len(identities) != 1:
+              raise SystemExit("Expected exactly one valid Developer ID Application identity for the configured team")
+          print(identities[0])
+          ')
+          echo "SIGNING_IDENTITY=$SIGNING_IDENTITY" >> "$GITHUB_ENV"
+          echo "SIGNING_TEAM_ID=$SIGNING_TEAM_ID" >> "$GITHUB_ENV"
+          echo 'NOTARYTOOL_PROFILE=translatedot-ci' >> "$GITHUB_ENV"
+          xcrun notarytool store-credentials translatedot-ci --keychain "$SIGNING_KEYCHAIN" \
+            --key "$SIGNING_DIRECTORY/api-key.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID"
 
-      - name: Verify app bundle
+      - name: Build, sign and notarize universal release
+        shell: bash
         run: |
-          test -d "$APP_PATH" || { echo "::error::未找到 $APP_PATH"; exit 1; }
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist"
-          codesign --verify --strict "$APP_PATH"
-          codesign -dv "$APP_PATH" 2>&1 | grep -E 'Signature|Identifier' || true
+          xcodebuild -version
+          bash scripts/package_macos.sh --version "$VERSION" --build "$GITHUB_RUN_NUMBER"
 
-      - name: Create DMG
+      - name: Remove signing credentials
+        if: always()
+        shell: bash
         run: |
-          STAGING=$(mktemp -d)
-          cp -R "$APP_PATH" "$STAGING/"
-          ln -s /Applications "$STAGING/Applications"
-          hdiutil create \
-            -volname "TranslateDot $VERSION" \
-            -srcfolder "$STAGING" \
-            -format UDZO \
-            -ov \
-            "TranslateDot-$VERSION.dmg"
+          if [[ -n "${SIGNING_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
+          if [[ -n "${SIGNING_DIRECTORY:-}" ]]; then
+            rm -rf "$SIGNING_DIRECTORY"
+          fi
 
-      - name: Upload build artifact
+      - name: Upload verified release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: TranslateDot-${{ inputs.version }}-dmg
-          path: TranslateDot-*.dmg
+          name: TranslateDot-${{ steps.version.outputs.version }}
+          path: |
+            dist/TranslateDot-*-macOS.dmg
+            dist/TranslateDot-*-macOS.zip
           if-no-files-found: error
+          retention-days: 7
 
-      - name: 计算上一个 tag
-        run: |
-          echo "PREV_TAG=$(git tag --sort=-v:refname | head -1)" >> "$GITHUB_ENV"
+  publish:
+    needs: build-dmg
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.build-dmg.outputs.version }}
+      COMMIT_SHA: ${{ needs.build-dmg.outputs.commit }}
+    steps:
+      - name: Download verified artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: TranslateDot-${{ needs.build-dmg.outputs.version }}
+          path: release
 
-      - name: Push tag
+      - name: Create tag and release
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "v$VERSION" -m "TranslateDot v$VERSION"
-          git push origin "v$VERSION"
+          # Creating the ref fails if another release already claimed this version.
+          gh api --method POST "repos/$GH_REPO/git/refs" \
+            -f "ref=refs/tags/v$VERSION" -f "sha=$COMMIT_SHA" >/dev/null
+          gh api --method POST "repos/$GH_REPO/releases/generate-notes" \
+            -f "tag_name=v$VERSION" -f "target_commitish=$COMMIT_SHA" --jq .body > release-notes.md
+          cat >> release-notes.md <<'NOTES'
 
-      - name: Create Release (changelogithub)
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          ARGS=(--to "v$VERSION" --name "TranslateDot v$VERSION" --assets "TranslateDot-$VERSION.dmg" --emoji --group --contributors)
-          if [ -n "$PREV_TAG" ]; then
-            ARGS=(--from "$PREV_TAG" "${ARGS[@]}")
-          fi
-          npx -y changelogithub "${ARGS[@]}"
+          ## 安装说明
 
-      - name: 追加安装说明
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release view "v$VERSION" --json body --jq .body > release-notes.md
-          {
-            echo ""
-            echo "## 安装说明"
-            echo ""
-            echo "1. 下载下方附件 \`TranslateDot-$VERSION.dmg\`，打开后将 TranslateDot 拖入「应用程序」文件夹。"
-            echo "2. 首次启动后按应用内提示，在「系统设置 → 隐私与安全性 → 辅助功能」中开启 TranslateDot。"
-            echo "3. 系统要求：macOS 15.0 或更高版本。"
-            echo ""
-            echo "本构建未进行 Apple 公证，首次打开如提示无法验证开发者，请在应用图标上右键选择「打开」。从旧版本覆盖安装后如辅助功能失效，请先运行 \`tccutil reset Accessibility com.simon.translatedot\` 再重新授权。"
-          } >> release-notes.md
-          gh release edit "v$VERSION" --notes-file release-notes.md
+          下载 DMG 并将 TranslateDot 拖入 Applications，或解压 ZIP 后安装。
+          本版本使用 Developer ID 签名并通过 Apple 公证，支持 Intel 与 Apple Silicon。
+          首次使用按需授予辅助功能和录屏权限。系统要求 macOS 15.0 或更高版本。
+          NOTES
+          gh release create "v$VERSION" \
+            "release/TranslateDot-$VERSION-macOS.dmg" "release/TranslateDot-$VERSION-macOS.zip" \
+            --verify-tag --title "TranslateDot v$VERSION" --notes-file release-notes.md

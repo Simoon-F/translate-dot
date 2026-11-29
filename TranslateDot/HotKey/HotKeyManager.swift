@@ -4,6 +4,9 @@ import KeyboardShortcuts
 import os
 
 extension KeyboardShortcuts.Name {
+    static let translateInput = Self("translateInput", initial: .init(.a, modifiers: [.option]))
+    static let extractScreenshotText = Self("extractScreenshotText", initial: .init(.s, modifiers: [.option, .shift]))
+    static let repeatCapture = Self("repeatCapture", initial: .init(.r, modifiers: [.option, .shift]))
     static let translateSelection = Self(
         "translateSelection",
         initial: .init(.d, modifiers: [.option])
@@ -22,7 +25,10 @@ final class HotKeyManager {
 
     init(
         selectionAction: @escaping @MainActor () -> Void,
-        screenshotAction: @escaping @MainActor () -> Void
+        screenshotAction: @escaping @MainActor () -> Void,
+        inputAction: @escaping @MainActor () -> Void = {},
+        ocrAction: @escaping @MainActor () -> Void = {},
+        repeatAction: @escaping @MainActor () -> Void = {}
     ) {
         configure(
             name: .translateSelection,
@@ -38,6 +44,12 @@ final class HotKeyManager {
             fallbackDescription: "⌥S",
             action: screenshotAction
         )
+        configure(name: .translateInput, defaultShortcut: .init(.a, modifiers: [.option]),
+                  identifier: 3, fallbackDescription: "⌥A", action: inputAction)
+        configure(name: .extractScreenshotText, defaultShortcut: .init(.s, modifiers: [.option, .shift]),
+                  identifier: 4, fallbackDescription: "⌥⇧S", action: ocrAction)
+        configure(name: .repeatCapture, defaultShortcut: .init(.r, modifiers: [.option, .shift]),
+                  identifier: 5, fallbackDescription: "⌥⇧R", action: repeatAction)
         isRunning = true
         logger.info("Global shortcut handlers installed")
     }
@@ -46,6 +58,9 @@ final class HotKeyManager {
         guard isRunning else { return }
         KeyboardShortcuts.removeHandler(for: .translateSelection)
         KeyboardShortcuts.removeHandler(for: .translateScreenshot)
+        KeyboardShortcuts.removeHandler(for: .translateInput)
+        KeyboardShortcuts.removeHandler(for: .extractScreenshotText)
+        KeyboardShortcuts.removeHandler(for: .repeatCapture)
         isRunning = false
     }
 

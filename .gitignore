@@ -4,3 +4,14 @@ DerivedData/
 dist/
 *.xcuserstate
 xcuserdata/
+
+# Signing private keys stay outside the repository.
+*.p12
+*.p8
+
+# Machine-local signing configuration and temporary credential containers.
+.env.signing.local
+*.pfx
+*.p12.b64
+*.pfx.b64
+*.keychain-db

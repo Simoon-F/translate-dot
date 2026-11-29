@@ -6,6 +6,8 @@ require 'xcodeproj'
 
 root = File.expand_path('..', __dir__)
 project_path = File.join(root, 'TranslateDot.xcodeproj')
+app_version = File.read(File.join(root, 'VERSION')).strip
+abort 'VERSION must contain three numeric components' unless app_version.match?(/\A\d+\.\d+\.\d+\z/)
 FileUtils.rm_rf(project_path)
 
 project = Xcodeproj::Project.new(project_path)
@@ -21,6 +23,12 @@ app_files = %w[
   App/AppDelegate.swift
   App/AppState.swift
   App/Localization.swift
+  Workflow/SessionHistory.swift
+  Translation/BackupTranslationService.swift
+  Accessibility/SelectionReplacementController.swift
+  Capture/SavedCaptureRegion.swift
+  Settings/ReadinessView.swift
+  Settings/BackupEngineSettingsView.swift
   Settings/AppSettings.swift
   Settings/SettingsView.swift
   Settings/LanguageModelsView.swift
@@ -47,6 +55,9 @@ app_files = %w[
 ].freeze
 
 test_files = %w[
+  SelectionReplacementTests.swift
+  WorkflowTests.swift
+  BackupTranslationTests.swift
   LanguageRouterTests.swift
   PanelPositionerTests.swift
   TranslationViewModelTests.swift
@@ -105,6 +116,8 @@ app_target.build_configurations.each do |config|
     'PRODUCT_BUNDLE_IDENTIFIER' => 'com.simon.translatedot',
     'PRODUCT_NAME' => '$(TARGET_NAME)',
     'INFOPLIST_FILE' => 'TranslateDot/Resources/Info.plist',
+    'MARKETING_VERSION' => app_version,
+    'CURRENT_PROJECT_VERSION' => '1',
     'GENERATE_INFOPLIST_FILE' => 'NO',
     'CODE_SIGN_STYLE' => 'Automatic',
     'ENABLE_APP_SANDBOX' => 'NO',

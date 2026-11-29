@@ -11,6 +11,10 @@ struct AppleTranslationHost<Content: View>: View {
         content()
             .translationTask(coordinator.configuration) { session in
                 guard let work = coordinator.currentWork() else { return }
+                // SwiftUI may still be winding down the previous configuration
+                // while the coordinator has already queued another route.
+                guard session.sourceLanguage == work.route.source,
+                      session.targetLanguage == work.route.target else { return }
 
                 if work.needsPreparation {
                     coordinator.translationWillPrepare(work)

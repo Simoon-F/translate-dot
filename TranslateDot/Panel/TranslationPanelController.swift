@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @MainActor
@@ -6,6 +7,9 @@ final class TranslationPanelController: NSObject, NSWindowDelegate {
     private let panel: TranslationPanel
     private let positioner = PanelPositioner()
     private let settings: AppSettings
+    private let viewModel: TranslationViewModel
+    private var settingsObservation: AnyCancellable?
+    private var isApplyingLayout = false
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var globalKeyMonitor: Any?
@@ -13,6 +17,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate {
 
     init(viewModel: TranslationViewModel, coordinator: TranslationCoordinator, settings: AppSettings) {
         self.settings = settings
+        self.viewModel = viewModel
         let panelSize = settings.panelSize
         panel = TranslationPanel(
             contentRect: CGRect(origin: .zero, size: panelSize),
@@ -44,12 +49,17 @@ final class TranslationPanelController: NSObject, NSWindowDelegate {
         hostingController.view.frame = CGRect(origin: .zero, size: panelSize)
         panel.contentViewController = hostingController
 
+        viewModel.onPanelLayoutChanged = { [weak self] in self?.applyLayout() }
+        settingsObservation = settings.$compactReadingMode.removeDuplicates().sink { [weak viewModel] value in
+            guard viewModel?.compactReadingMode != value else { return }
+            viewModel?.compactReadingMode = value
+        }
         installOutsideClickMonitors()
         installKeyboardMonitors()
     }
 
     func show(anchor: CGRect?) {
-        let desiredSize = settings.panelSize
+        let desiredSize = desiredPanelSize
         if panel.frame.size != desiredSize {
             panel.setContentSize(desiredSize)
         }
@@ -80,7 +90,27 @@ final class TranslationPanelController: NSObject, NSWindowDelegate {
     }
 
     func windowDidResize(_ notification: Notification) {
+        guard !isApplyingLayout, !viewModel.showsCompactResult else { return }
         settings.updatePanelSize(panel.frame.size)
+    }
+
+    private var desiredPanelSize: CGSize {
+        if viewModel.showsCompactResult { return CGSize(width: 460, height: 300) }
+        return CGSize(width: max(settings.panelSize.width, viewModel.minimumPanelSize.width),
+                      height: max(settings.panelSize.height, viewModel.minimumPanelSize.height))
+    }
+
+    private func applyLayout() {
+        if settings.compactReadingMode != viewModel.compactReadingMode {
+            settings.compactReadingMode = viewModel.compactReadingMode
+        }
+        let desired = desiredPanelSize
+        isApplyingLayout = true
+        defer { isApplyingLayout = false }
+        panel.minSize = viewModel.minimumPanelSize
+        guard panel.frame.size != desired else { return }
+        panel.setFrame(CGRect(x: panel.frame.minX, y: panel.frame.maxY - desired.height,
+                              width: desired.width, height: desired.height), display: true)
     }
 
     private func installOutsideClickMonitors() {
@@ -98,7 +128,7 @@ final class TranslationPanelController: NSObject, NSWindowDelegate {
     }
 
     private func hideIfPointerIsOutside() {
-        guard panel.isVisible else { return }
+        guard panel.isVisible, !viewModel.isPinned else { return }
         if !panel.frame.contains(NSEvent.mouseLocation) {
             hide()
         }

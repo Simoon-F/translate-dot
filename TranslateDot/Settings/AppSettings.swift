@@ -6,7 +6,7 @@ import Foundation
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
     static let defaultPanelSize = CGSize(width: 640, height: 500)
-    static let minimumPanelSize = CGSize(width: 520, height: 400)
+    static let minimumPanelSize = CGSize(width: 520, height: 440)
     static let maximumPanelSize = CGSize(width: 1_000, height: 800)
 
     @Published var sourceLanguageIdentifier: String {
@@ -23,6 +23,14 @@ final class AppSettings: ObservableObject {
     }
     @Published private(set) var supportedLanguageIdentifiers: [String]
     @Published private(set) var panelSize: CGSize
+    @Published var compactReadingMode: Bool {
+        didSet { defaults.set(compactReadingMode, forKey: "settings.compactReadingMode") }
+    }
+    @Published var backupEngine: BackupEngineConfiguration {
+        didSet { defaults.set(try? JSONEncoder().encode(backupEngine), forKey: "settings.backupEngine") }
+    }
+    var hasSeenReadiness: Bool { defaults.bool(forKey: "settings.hasSeenReadiness") }
+    func markReadinessSeen() { defaults.set(true, forKey: "settings.hasSeenReadiness") }
 
     private let defaults: UserDefaults
 
@@ -42,6 +50,9 @@ final class AppSettings: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        compactReadingMode = defaults.bool(forKey: "settings.compactReadingMode")
+        backupEngine = defaults.data(forKey: "settings.backupEngine")
+            .flatMap { try? JSONDecoder().decode(BackupEngineConfiguration.self, from: $0) } ?? BackupEngineConfiguration()
         sourceLanguageIdentifier = defaults.string(forKey: Keys.sourceLanguage) ?? ""
         targetLanguageIdentifier = defaults.string(forKey: Keys.targetLanguage) ?? "zh-Hans"
         reverseTargetLanguageIdentifier = defaults.string(forKey: Keys.reverseTargetLanguage) ?? "en"
